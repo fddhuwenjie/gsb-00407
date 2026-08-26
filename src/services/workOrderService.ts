@@ -15,8 +15,6 @@ import { generateId, now, BusinessError, validateRequiredFields } from '../utils
 import { getVehicleById, updateVehicle, incrementRepairCount, updateLastFaultLevel } from './vehicleService';
 import { getMaintenancePlanById, completeMaintenancePlan, checkAndGeneratePlansForFault } from './maintenancePlanService';
 import {
-  getSparePartById,
-  consumePart,
   returnPart,
   getWorkOrderParts,
   preemptPart,
@@ -226,7 +224,7 @@ export function preemptSparePart(orderId: string, partId: string, quantity: numb
   return preemptPart(orderId, partId, quantity, operator);
 }
 
-export function useSparePart(orderId: string, partId: string, quantity: number, operator: string): WorkOrderPart {
+export function useSparePart(orderId: string, partId: string, quantity: number, operator: string): PartPreempt {
   const order = getWorkOrderById(orderId);
   if (!order) {
     throw new BusinessError('ORDER_NOT_FOUND', '工单不存在');
@@ -236,16 +234,10 @@ export function useSparePart(orderId: string, partId: string, quantity: number, 
     throw new BusinessError('INVALID_STATUS', '只有维修中状态的工单才能领用备件');
   }
 
-  const part = getSparePartById(partId);
-  if (!part) {
-    throw new BusinessError('PART_NOT_FOUND', '备件不存在');
-  }
-
-  if (quantity <= 0) {
-    throw new BusinessError('INVALID_QUANTITY', '领用数量必须大于0');
-  }
-
-  return consumePart(orderId, partId, quantity, operator);
+  // 领用（真实领用接口）在工单完成前只创建预留、扣减可用数量，实体库存保持不变。
+  // 库存的实际扣减推迟到工单验收完成时由 confirmAllPreempts 执行；取消或驳回时
+  // 由 releaseAllPreempts 释放预留。这样领用与预占共享同一套一致性保证。
+  return preemptPart(orderId, partId, quantity, operator);
 }
 
 export function completeWorkOrder(id: string, completionResult: string): WorkOrder {

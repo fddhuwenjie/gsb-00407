@@ -144,17 +144,8 @@ export function preemptPart(
   quantity: number,
   operator: string
 ): PartPreempt {
-  const part = getSparePartById(partId);
-  if (!part) {
-    throw new BusinessError('PART_NOT_FOUND', '备件不存在');
-  }
-
   if (quantity <= 0) {
     throw new BusinessError('INVALID_QUANTITY', '预占数量必须大于0');
-  }
-
-  if (part.available_quantity < quantity) {
-    throw new BusinessError('INSUFFICIENT_STOCK', `可用库存不足，当前可用: ${part.available_quantity}，需要: ${quantity}`);
   }
 
   const db = getDatabase();
@@ -162,28 +153,42 @@ export function preemptPart(
   const preemptId = generateId();
   const createdAt = now();
 
-  const existingPreempt = db.prepare(`
-    SELECT * FROM part_preempts 
-    WHERE work_order_id = ? AND part_id = ? AND status = 'preempted'
-  `).get(workOrderId, partId) as PartPreempt | undefined;
-
-  if (existingPreempt) {
-    throw new BusinessError('DUPLICATE_PREEMPT', '该备件已在此工单中预占，不能重复预占');
-  }
-
-  const beforeBalance = part.stock_quantity;
-  const afterBalance = beforeBalance;
-  const beforePreempt = part.preempt_quantity;
-  const afterPreempt = beforePreempt + quantity;
-  const beforeAvailable = part.available_quantity;
-  const afterAvailable = beforeAvailable - quantity;
-
+  // Read, validate and write are all performed inside a single transaction and the
+  // stock update uses a conditional decrement (WHERE available_quantity >= ?). This
+  // guarantees two concurrent work orders can never over-reserve the same part: the
+  // second reservation whose demand no longer fits changes 0 rows and is rejected.
   const tx = db.transaction(() => {
-    db.prepare(`
+    const part = getSparePartById(partId);
+    if (!part) {
+      throw new BusinessError('PART_NOT_FOUND', '备件不存在');
+    }
+
+    const existingPreempt = db.prepare(`
+      SELECT * FROM part_preempts 
+      WHERE work_order_id = ? AND part_id = ? AND status = 'preempted'
+    `).get(workOrderId, partId) as PartPreempt | undefined;
+
+    if (existingPreempt) {
+      throw new BusinessError('DUPLICATE_PREEMPT', '该备件已在此工单中预占，不能重复预占');
+    }
+
+    const result = db.prepare(`
       UPDATE spare_parts 
-      SET preempt_quantity = ?, available_quantity = ?, updated_at = ? 
-      WHERE id = ?
-    `).run(afterPreempt, afterAvailable, createdAt, partId);
+      SET preempt_quantity = preempt_quantity + ?,
+          available_quantity = available_quantity - ?,
+          updated_at = ? 
+      WHERE id = ? AND available_quantity >= ?
+    `).run(quantity, quantity, createdAt, partId, quantity);
+
+    if (result.changes === 0) {
+      throw new BusinessError('INSUFFICIENT_STOCK', `可用库存不足，当前可用: ${part.available_quantity}，需要: ${quantity}`);
+    }
+
+    const updated = getSparePartById(partId)!;
+    const beforeBalance = updated.stock_quantity;
+    const afterBalance = beforeBalance;
+    const afterPreempt = updated.preempt_quantity;
+    const beforePreempt = afterPreempt - quantity;
 
     db.prepare(`
       INSERT INTO part_transactions (
@@ -372,41 +377,48 @@ export function getWorkOrderPreempts(workOrderId: string, status?: PreemptStatus
 }
 
 export function consumePart(workOrderId: string, partId: string, quantity: number, operator: string): WorkOrderPart {
-  const part = getSparePartById(partId);
-  if (!part) {
-    throw new BusinessError('PART_NOT_FOUND', '备件不存在');
-  }
-
   if (quantity <= 0) {
     throw new BusinessError('INVALID_QUANTITY', '领用数量必须大于0');
-  }
-
-  if (part.available_quantity < quantity) {
-    throw new BusinessError('INSUFFICIENT_STOCK', `可用库存不足，当前可用: ${part.available_quantity}，需要: ${quantity}`);
   }
 
   const db = getDatabase();
   const id = generateId();
   const txnId = generateId();
   const createdAt = now();
-  const beforeBalance = part.stock_quantity;
-  const afterBalance = beforeBalance - quantity;
-  const beforePreempt = part.preempt_quantity;
-  const afterPreempt = beforePreempt;
-  const beforeAvailable = part.available_quantity;
-  const afterAvailable = beforeAvailable - quantity;
 
-  const existingPart = db.prepare(`
-    SELECT * FROM work_order_parts WHERE work_order_id = ? AND part_id = ? AND returned = 0
-  `).get(workOrderId, partId);
-
-  if (existingPart) {
-    throw new BusinessError('DUPLICATE_PART', '该备件已在此工单中领用，不能重复领用');
-  }
-
+  // Same atomicity guarantee as preemptPart: the conditional decrement prevents two
+  // concurrent work orders from consuming more than the available stock.
   const tx = db.transaction(() => {
-    db.prepare('UPDATE spare_parts SET stock_quantity = ?, available_quantity = ?, updated_at = ? WHERE id = ?')
-      .run(afterBalance, afterAvailable, createdAt, partId);
+    const part = getSparePartById(partId);
+    if (!part) {
+      throw new BusinessError('PART_NOT_FOUND', '备件不存在');
+    }
+
+    const existingPart = db.prepare(`
+      SELECT * FROM work_order_parts WHERE work_order_id = ? AND part_id = ? AND returned = 0
+    `).get(workOrderId, partId);
+
+    if (existingPart) {
+      throw new BusinessError('DUPLICATE_PART', '该备件已在此工单中领用，不能重复领用');
+    }
+
+    const result = db.prepare(`
+      UPDATE spare_parts 
+      SET stock_quantity = stock_quantity - ?,
+          available_quantity = available_quantity - ?,
+          updated_at = ? 
+      WHERE id = ? AND available_quantity >= ?
+    `).run(quantity, quantity, createdAt, partId, quantity);
+
+    if (result.changes === 0) {
+      throw new BusinessError('INSUFFICIENT_STOCK', `可用库存不足，当前可用: ${part.available_quantity}，需要: ${quantity}`);
+    }
+
+    const updated = getSparePartById(partId)!;
+    const afterBalance = updated.stock_quantity;
+    const beforeBalance = afterBalance + quantity;
+    const beforePreempt = updated.preempt_quantity;
+    const afterPreempt = beforePreempt;
 
     db.prepare(`
       INSERT INTO part_transactions (
