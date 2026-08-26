@@ -144,17 +144,8 @@ export function preemptPart(
   quantity: number,
   operator: string
 ): PartPreempt {
-  const part = getSparePartById(partId);
-  if (!part) {
-    throw new BusinessError('PART_NOT_FOUND', '备件不存在');
-  }
-
   if (quantity <= 0) {
     throw new BusinessError('INVALID_QUANTITY', '预占数量必须大于0');
-  }
-
-  if (part.available_quantity < quantity) {
-    throw new BusinessError('INSUFFICIENT_STOCK', `可用库存不足，当前可用: ${part.available_quantity}，需要: ${quantity}`);
   }
 
   const db = getDatabase();
@@ -162,35 +153,46 @@ export function preemptPart(
   const preemptId = generateId();
   const createdAt = now();
 
-  const existingPreempt = db.prepare(`
-    SELECT * FROM part_preempts 
-    WHERE work_order_id = ? AND part_id = ? AND status = 'preempted'
-  `).get(workOrderId, partId) as PartPreempt | undefined;
-
-  if (existingPreempt) {
-    throw new BusinessError('DUPLICATE_PREEMPT', '该备件已在此工单中预占，不能重复预占');
-  }
-
-  const beforeBalance = part.stock_quantity;
-  const afterBalance = beforeBalance;
-  const beforePreempt = part.preempt_quantity;
-  const afterPreempt = beforePreempt + quantity;
-  const beforeAvailable = part.available_quantity;
-  const afterAvailable = beforeAvailable - quantity;
-
+  // 整个预占在单个事务内完成：重读库存 -> 查重 -> 条件更新 -> 写流水，
+  // 条件 UPDATE 保证并发预占不会使 available_quantity 变负（超额预留）
   const tx = db.transaction(() => {
-    db.prepare(`
+    const part = db.prepare('SELECT * FROM spare_parts WHERE id = ?').get(partId) as SparePart | undefined;
+    if (!part) {
+      throw new BusinessError('PART_NOT_FOUND', '备件不存在');
+    }
+
+    const existingPreempt = db.prepare(`
+      SELECT id FROM part_preempts 
+      WHERE work_order_id = ? AND part_id = ? AND status = 'preempted'
+    `).get(workOrderId, partId);
+
+    if (existingPreempt) {
+      throw new BusinessError('DUPLICATE_PREEMPT', '该备件已在此工单中预占，不能重复预占');
+    }
+
+    const updateResult = db.prepare(`
       UPDATE spare_parts 
-      SET preempt_quantity = ?, available_quantity = ?, updated_at = ? 
-      WHERE id = ?
-    `).run(afterPreempt, afterAvailable, createdAt, partId);
+      SET preempt_quantity = preempt_quantity + ?, 
+          available_quantity = available_quantity - ?, 
+          updated_at = ? 
+      WHERE id = ? AND available_quantity >= ?
+    `).run(quantity, quantity, createdAt, partId, quantity);
+
+    if (updateResult.changes === 0) {
+      throw new BusinessError('INSUFFICIENT_STOCK', `可用库存不足，当前可用: ${part.available_quantity}，需要: ${quantity}`);
+    }
 
     db.prepare(`
       INSERT INTO part_transactions (
         id, part_id, work_order_id, type, quantity, before_balance,
         after_balance, before_preempt, after_preempt, operator, remark, created_at
       ) VALUES (?, ?, ?, 'preempt', ?, ?, ?, ?, ?, ?, '备件预占', ?)
-    `).run(txnId, partId, workOrderId, quantity, beforeBalance, afterBalance, beforePreempt, afterPreempt, operator, createdAt);
+    `).run(
+      txnId, partId, workOrderId, quantity,
+      part.stock_quantity, part.stock_quantity,
+      part.preempt_quantity, part.preempt_quantity + quantity,
+      operator, createdAt
+    );
 
     db.prepare(`
       INSERT INTO part_preempts (
@@ -212,54 +214,61 @@ export function releasePreempt(
   reason?: string
 ): PartPreempt {
   const db = getDatabase();
-
-  const preempt = db.prepare(`
-    SELECT * FROM part_preempts 
-    WHERE work_order_id = ? AND part_id = ? AND status = 'preempted'
-  `).get(workOrderId, partId) as PartPreempt | undefined;
-
-  if (!preempt) {
-    throw new BusinessError('PREEMPT_NOT_FOUND', '未找到该工单的预占备件记录');
-  }
-
-  const part = getSparePartById(partId);
-  if (!part) {
-    throw new BusinessError('PART_NOT_FOUND', '备件不存在');
-  }
-
   const txnId = generateId();
   const createdAt = now();
-  const beforeBalance = part.stock_quantity;
-  const afterBalance = beforeBalance;
-  const beforePreempt = part.preempt_quantity;
-  const afterPreempt = beforePreempt - preempt.quantity;
-  const beforeAvailable = part.available_quantity;
-  const afterAvailable = beforeAvailable + preempt.quantity;
+  let preemptId = '';
 
   const tx = db.transaction(() => {
-    db.prepare(`
+    const preempt = db.prepare(`
+      SELECT * FROM part_preempts 
+      WHERE work_order_id = ? AND part_id = ? AND status = 'preempted'
+    `).get(workOrderId, partId) as PartPreempt | undefined;
+
+    if (!preempt) {
+      throw new BusinessError('PREEMPT_NOT_FOUND', '未找到该工单的预占备件记录');
+    }
+
+    const part = db.prepare('SELECT * FROM spare_parts WHERE id = ?').get(partId) as SparePart | undefined;
+    if (!part) {
+      throw new BusinessError('PART_NOT_FOUND', '备件不存在');
+    }
+
+    preemptId = preempt.id;
+
+    const updateResult = db.prepare(`
       UPDATE spare_parts 
-      SET preempt_quantity = ?, available_quantity = ?, updated_at = ? 
-      WHERE id = ?
-    `).run(afterPreempt, afterAvailable, createdAt, partId);
+      SET preempt_quantity = preempt_quantity - ?, 
+          available_quantity = available_quantity + ?, 
+          updated_at = ? 
+      WHERE id = ? AND preempt_quantity >= ?
+    `).run(preempt.quantity, preempt.quantity, createdAt, partId, preempt.quantity);
+
+    if (updateResult.changes === 0) {
+      throw new BusinessError('PREEMPT_MISMATCH', '预占数量与库存记录不一致，无法释放');
+    }
 
     db.prepare(`
       INSERT INTO part_transactions (
         id, part_id, work_order_id, type, quantity, before_balance,
         after_balance, before_preempt, after_preempt, operator, remark, created_at
       ) VALUES (?, ?, ?, 'preempt_release', ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(txnId, partId, workOrderId, preempt.quantity, beforeBalance, afterBalance, beforePreempt, afterPreempt, operator, reason || '预占释放', createdAt);
+    `).run(
+      txnId, partId, workOrderId, preempt.quantity,
+      part.stock_quantity, part.stock_quantity,
+      part.preempt_quantity, part.preempt_quantity - preempt.quantity,
+      operator, reason || '预占释放', createdAt
+    );
 
     db.prepare(`
       UPDATE part_preempts 
       SET status = 'released', released_at = ?, released_by = ?, release_reason = ? 
-      WHERE id = ?
+      WHERE id = ? AND status = 'preempted'
     `).run(createdAt, operator, reason || null, preempt.id);
   });
 
   tx();
 
-  return getPartPreemptById(preempt.id)!;
+  return getPartPreemptById(preemptId)!;
 }
 
 export function confirmPreempt(
@@ -268,49 +277,56 @@ export function confirmPreempt(
   operator: string
 ): PartPreempt {
   const db = getDatabase();
-
-  const preempt = db.prepare(`
-    SELECT * FROM part_preempts 
-    WHERE work_order_id = ? AND part_id = ? AND status = 'preempted'
-  `).get(workOrderId, partId) as PartPreempt | undefined;
-
-  if (!preempt) {
-    throw new BusinessError('PREEMPT_NOT_FOUND', '未找到该工单的预占备件记录');
-  }
-
-  const part = getSparePartById(partId);
-  if (!part) {
-    throw new BusinessError('PART_NOT_FOUND', '备件不存在');
-  }
-
   const txnId = generateId();
   const workOrderPartId = generateId();
   const createdAt = now();
-  const beforeBalance = part.stock_quantity;
-  const afterBalance = beforeBalance - preempt.quantity;
-  const beforePreempt = part.preempt_quantity;
-  const afterPreempt = beforePreempt - preempt.quantity;
-  const beforeAvailable = part.available_quantity;
-  const afterAvailable = beforeAvailable;
+  let preemptId = '';
 
   const tx = db.transaction(() => {
-    db.prepare(`
+    const preempt = db.prepare(`
+      SELECT * FROM part_preempts 
+      WHERE work_order_id = ? AND part_id = ? AND status = 'preempted'
+    `).get(workOrderId, partId) as PartPreempt | undefined;
+
+    if (!preempt) {
+      throw new BusinessError('PREEMPT_NOT_FOUND', '未找到该工单的预占备件记录');
+    }
+
+    const part = db.prepare('SELECT * FROM spare_parts WHERE id = ?').get(partId) as SparePart | undefined;
+    if (!part) {
+      throw new BusinessError('PART_NOT_FOUND', '备件不存在');
+    }
+
+    preemptId = preempt.id;
+
+    const updateResult = db.prepare(`
       UPDATE spare_parts 
-      SET stock_quantity = ?, preempt_quantity = ?, updated_at = ? 
-      WHERE id = ?
-    `).run(afterBalance, afterPreempt, createdAt, partId);
+      SET stock_quantity = stock_quantity - ?, 
+          preempt_quantity = preempt_quantity - ?, 
+          updated_at = ? 
+      WHERE id = ? AND preempt_quantity >= ? AND stock_quantity >= ?
+    `).run(preempt.quantity, preempt.quantity, createdAt, partId, preempt.quantity, preempt.quantity);
+
+    if (updateResult.changes === 0) {
+      throw new BusinessError('PREEMPT_MISMATCH', '预占数量与库存记录不一致，无法确认扣减');
+    }
 
     db.prepare(`
       INSERT INTO part_transactions (
         id, part_id, work_order_id, type, quantity, before_balance,
         after_balance, before_preempt, after_preempt, operator, remark, created_at
       ) VALUES (?, ?, ?, 'preempt_confirm', ?, ?, ?, ?, ?, ?, '预占确认-正式扣减', ?)
-    `).run(txnId, partId, workOrderId, preempt.quantity, beforeBalance, afterBalance, beforePreempt, afterPreempt, operator, createdAt);
+    `).run(
+      txnId, partId, workOrderId, preempt.quantity,
+      part.stock_quantity, part.stock_quantity - preempt.quantity,
+      part.preempt_quantity, part.preempt_quantity - preempt.quantity,
+      operator, createdAt
+    );
 
     db.prepare(`
       UPDATE part_preempts 
       SET status = 'confirmed', confirmed_at = ?, confirmed_by = ? 
-      WHERE id = ?
+      WHERE id = ? AND status = 'preempted'
     `).run(createdAt, operator, preempt.id);
 
     db.prepare(`
@@ -322,7 +338,7 @@ export function confirmPreempt(
 
   tx();
 
-  return getPartPreemptById(preempt.id)!;
+  return getPartPreemptById(preemptId)!;
 }
 
 export function releaseAllPreempts(workOrderId: string, operator: string, reason?: string): PartPreempt[] {
@@ -369,62 +385,6 @@ export function getWorkOrderPreempts(workOrderId: string, status?: PreemptStatus
   }
   return db.prepare('SELECT * FROM part_preempts WHERE work_order_id = ? ORDER BY preempted_at DESC')
     .all(workOrderId) as PartPreempt[];
-}
-
-export function consumePart(workOrderId: string, partId: string, quantity: number, operator: string): WorkOrderPart {
-  const part = getSparePartById(partId);
-  if (!part) {
-    throw new BusinessError('PART_NOT_FOUND', '备件不存在');
-  }
-
-  if (quantity <= 0) {
-    throw new BusinessError('INVALID_QUANTITY', '领用数量必须大于0');
-  }
-
-  if (part.available_quantity < quantity) {
-    throw new BusinessError('INSUFFICIENT_STOCK', `可用库存不足，当前可用: ${part.available_quantity}，需要: ${quantity}`);
-  }
-
-  const db = getDatabase();
-  const id = generateId();
-  const txnId = generateId();
-  const createdAt = now();
-  const beforeBalance = part.stock_quantity;
-  const afterBalance = beforeBalance - quantity;
-  const beforePreempt = part.preempt_quantity;
-  const afterPreempt = beforePreempt;
-  const beforeAvailable = part.available_quantity;
-  const afterAvailable = beforeAvailable - quantity;
-
-  const existingPart = db.prepare(`
-    SELECT * FROM work_order_parts WHERE work_order_id = ? AND part_id = ? AND returned = 0
-  `).get(workOrderId, partId);
-
-  if (existingPart) {
-    throw new BusinessError('DUPLICATE_PART', '该备件已在此工单中领用，不能重复领用');
-  }
-
-  const tx = db.transaction(() => {
-    db.prepare('UPDATE spare_parts SET stock_quantity = ?, available_quantity = ?, updated_at = ? WHERE id = ?')
-      .run(afterBalance, afterAvailable, createdAt, partId);
-
-    db.prepare(`
-      INSERT INTO part_transactions (
-        id, part_id, work_order_id, type, quantity, before_balance,
-        after_balance, before_preempt, after_preempt, operator, remark, created_at
-      ) VALUES (?, ?, ?, 'outbound', ?, ?, ?, ?, ?, ?, '工单领用', ?)
-    `).run(txnId, partId, workOrderId, quantity, beforeBalance, afterBalance, beforePreempt, afterPreempt, operator, createdAt);
-
-    db.prepare(`
-      INSERT INTO work_order_parts (
-        id, work_order_id, part_id, part_name, quantity, unit_price, returned, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-    `).run(id, workOrderId, partId, part.name, quantity, part.unit_price, createdAt);
-  });
-
-  tx();
-
-  return getWorkOrderPartById(id)!;
 }
 
 export function returnPart(workOrderId: string, partId: string, operator: string): WorkOrderPart {

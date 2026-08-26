@@ -16,7 +16,6 @@ import { getVehicleById, updateVehicle, incrementRepairCount, updateLastFaultLev
 import { getMaintenancePlanById, completeMaintenancePlan, checkAndGeneratePlansForFault } from './maintenancePlanService';
 import {
   getSparePartById,
-  consumePart,
   returnPart,
   getWorkOrderParts,
   preemptPart,
@@ -226,7 +225,9 @@ export function preemptSparePart(orderId: string, partId: string, quantity: numb
   return preemptPart(orderId, partId, quantity, operator);
 }
 
-export function useSparePart(orderId: string, partId: string, quantity: number, operator: string): WorkOrderPart {
+// 维修中领用备件 = 从可用库存中预留，不扣减实际库存；
+// 实际扣减发生在工单验收完成（confirmAllPreempts），取消/驳回则释放预留
+export function useSparePart(orderId: string, partId: string, quantity: number, operator: string): PartPreempt {
   const order = getWorkOrderById(orderId);
   if (!order) {
     throw new BusinessError('ORDER_NOT_FOUND', '工单不存在');
@@ -245,7 +246,7 @@ export function useSparePart(orderId: string, partId: string, quantity: number, 
     throw new BusinessError('INVALID_QUANTITY', '领用数量必须大于0');
   }
 
-  return consumePart(orderId, partId, quantity, operator);
+  return preemptPart(orderId, partId, quantity, operator);
 }
 
 export function completeWorkOrder(id: string, completionResult: string): WorkOrder {
@@ -568,8 +569,9 @@ export function getWorkOrderStatistics(filter: WorkOrderStatisticsFilter): WorkO
 
   const result: WorkOrderStatisticsItem[] = rows.map(row => {
     const timeoutInfo = getWorkOrderTimeoutInfo(row.id);
+    // 实际消耗只统计 work_order_parts：预占确认时已生成对应领用记录，
+    // 不能再叠加 part_preempts 中 confirmed 记录，否则成本双倍计
     const parts = getWorkOrderParts(row.id);
-    const preempts = getWorkOrderPreempts(row.id, 'confirmed');
 
     const partsCount = parts.length;
     let totalCost = 0;
@@ -578,9 +580,6 @@ export function getWorkOrderStatistics(filter: WorkOrderStatisticsFilter): WorkO
       if (!p.returned) {
         totalCost += p.quantity * p.unit_price;
       }
-    }
-    for (const p of preempts) {
-      totalCost += p.quantity * p.unit_price;
     }
 
     return {
