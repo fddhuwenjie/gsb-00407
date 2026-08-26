@@ -30,6 +30,22 @@ import {
   recommendTechnicians,
 } from './technicianService';
 
+const VALID_TRANSITIONS: Record<WorkOrderStatus, WorkOrderStatus[]> = {
+  pending_assign: ['in_repair', 'cancelled'],
+  in_repair: ['pending_acceptance', 'cancelled'],
+  pending_acceptance: ['completed', 'rejected', 'cancelled'],
+  completed: [],
+  cancelled: [],
+  rejected: [],
+};
+
+function validateStatusTransition(current: WorkOrderStatus, target: WorkOrderStatus): void {
+  const allowed = VALID_TRANSITIONS[current];
+  if (!allowed.includes(target)) {
+    throw new BusinessError('INVALID_STATUS', `非法状态流转：${current} 不能变更为 ${target}`);
+  }
+}
+
 export function createWorkOrder(data: {
   vehicle_id: string;
   title: string;
@@ -117,9 +133,7 @@ export function assignWorkOrder(id: string, assignedTo: string): WorkOrder {
     throw new BusinessError('ORDER_NOT_FOUND', '工单不存在');
   }
 
-  if (order.status !== 'pending_assign') {
-    throw new BusinessError('INVALID_STATUS', '只有待派工状态的工单才能派工');
-  }
+  validateStatusTransition(order.status, 'in_repair');
 
   const tech = getTechnicianById(assignedTo);
   if (!tech) {
@@ -140,8 +154,8 @@ export function assignWorkOrder(id: string, assignedTo: string): WorkOrder {
 
   const tx = db.transaction(() => {
     db.prepare(`
-      UPDATE work_orders 
-      SET status = 'in_repair', assigned_to = ?, updated_at = ?, in_repair_at = ? 
+      UPDATE work_orders
+      SET status = 'in_repair', assigned_to = ?, updated_at = ?, in_repair_at = ?
       WHERE id = ?
     `).run(assignedTo, updatedAt, inRepairAt, id);
 
@@ -232,20 +246,11 @@ export function useSparePart(orderId: string, partId: string, quantity: number, 
     throw new BusinessError('ORDER_NOT_FOUND', '工单不存在');
   }
 
-  if (order.status !== 'in_repair') {
-    throw new BusinessError('INVALID_STATUS', '只有维修中状态的工单才能领用备件');
+  if (order.status === 'in_repair' || order.status === 'pending_acceptance') {
+    throw new BusinessError('PREEMPT_REQUIRED', '维修工单只能通过预留方式领用备件，请调用预留接口，完工验收后才正式扣减');
   }
 
-  const part = getSparePartById(partId);
-  if (!part) {
-    throw new BusinessError('PART_NOT_FOUND', '备件不存在');
-  }
-
-  if (quantity <= 0) {
-    throw new BusinessError('INVALID_QUANTITY', '领用数量必须大于0');
-  }
-
-  return consumePart(orderId, partId, quantity, operator);
+  throw new BusinessError('INVALID_STATUS', '只有维修中状态的工单才能领用备件');
 }
 
 export function completeWorkOrder(id: string, completionResult: string): WorkOrder {
@@ -254,9 +259,7 @@ export function completeWorkOrder(id: string, completionResult: string): WorkOrd
     throw new BusinessError('ORDER_NOT_FOUND', '工单不存在');
   }
 
-  if (order.status !== 'in_repair') {
-    throw new BusinessError('INVALID_STATUS', '只有维修中状态的工单才能完工');
-  }
+  validateStatusTransition(order.status, 'pending_acceptance');
 
   const db = getDatabase();
   const updatedAt = now();
@@ -274,9 +277,7 @@ export function acceptWorkOrder(id: string, acceptanceResult: string, acceptedBy
     throw new BusinessError('ORDER_NOT_FOUND', '工单不存在');
   }
 
-  if (order.status !== 'pending_acceptance') {
-    throw new BusinessError('INVALID_STATUS', '只有待验收状态的工单才能验收');
-  }
+  validateStatusTransition(order.status, 'completed');
 
   const db = getDatabase();
   const acceptedAt = now();
@@ -284,8 +285,8 @@ export function acceptWorkOrder(id: string, acceptanceResult: string, acceptedBy
 
   const tx = db.transaction(() => {
     db.prepare(`
-      UPDATE work_orders 
-      SET status = 'completed', acceptance_result = ?, accepted_by = ?, accepted_at = ?, updated_at = ? 
+      UPDATE work_orders
+      SET status = 'completed', acceptance_result = ?, accepted_by = ?, accepted_at = ?, updated_at = ?
       WHERE id = ?
     `).run(acceptanceResult, acceptedBy, acceptedAt, updatedAt, id);
 
@@ -300,7 +301,7 @@ export function acceptWorkOrder(id: string, acceptanceResult: string, acceptedBy
     }
 
     db.prepare(`
-      UPDATE vehicles 
+      UPDATE vehicles
       SET last_maintenance_date = ?, last_maintenance_mileage = current_mileage, updated_at = ?
       WHERE id = ?
     `).run(acceptedAt, updatedAt, order.vehicle_id);
@@ -317,9 +318,7 @@ export function rejectWorkOrder(id: string, rejectReason: string, operator: stri
     throw new BusinessError('ORDER_NOT_FOUND', '工单不存在');
   }
 
-  if (order.status !== 'pending_acceptance') {
-    throw new BusinessError('INVALID_STATUS', '只有待验收状态的工单才能驳回');
-  }
+  validateStatusTransition(order.status, 'rejected');
 
   const db = getDatabase();
   const rejectedAt = now();
@@ -327,12 +326,21 @@ export function rejectWorkOrder(id: string, rejectReason: string, operator: stri
 
   const tx = db.transaction(() => {
     db.prepare(`
-      UPDATE work_orders 
-      SET status = 'rejected', rejected_at = ?, reject_reason = ?, updated_at = ? 
+      UPDATE work_orders
+      SET status = 'rejected', rejected_at = ?, reject_reason = ?, updated_at = ?
       WHERE id = ?
     `).run(rejectedAt, rejectReason, updatedAt, id);
 
     releaseAllPreempts(id, operator, '验收驳回');
+
+    const parts = getWorkOrderParts(id);
+    for (const part of parts) {
+      if (!part.returned) {
+        returnPart(id, part.part_id, operator);
+      }
+    }
+
+    updateVehicle(order.vehicle_id, { status: 'idle' } as any);
   });
 
   tx();
@@ -346,17 +354,15 @@ export function cancelWorkOrder(id: string, cancelReason: string, operator: stri
     throw new BusinessError('ORDER_NOT_FOUND', '工单不存在');
   }
 
-  if (order.status === 'completed' || order.status === 'cancelled') {
-    throw new BusinessError('INVALID_STATUS', '已完成或已作废的工单不能再次作废');
-  }
+  validateStatusTransition(order.status, 'cancelled');
 
   const db = getDatabase();
   const cancelledAt = now();
 
   const tx = db.transaction(() => {
     db.prepare(`
-      UPDATE work_orders 
-      SET status = 'cancelled', cancelled_at = ?, cancel_reason = ?, updated_at = ? 
+      UPDATE work_orders
+      SET status = 'cancelled', cancelled_at = ?, cancel_reason = ?, updated_at = ?
       WHERE id = ?
     `).run(cancelledAt, cancelReason, cancelledAt, id);
 
@@ -416,8 +422,8 @@ export function updateTimeoutConfig(faultLevel: FaultLevel, warningHours: number
 
   if (existing) {
     db.prepare(`
-      UPDATE timeout_configs 
-      SET warning_hours = ?, overdue_hours = ?, updated_at = ? 
+      UPDATE timeout_configs
+      SET warning_hours = ?, overdue_hours = ?, updated_at = ?
       WHERE id = ?
     `).run(warningHours, overdueHours, updatedAt, existing.id);
   } else {
@@ -482,7 +488,7 @@ export function getWorkOrderTimeoutInfo(workOrderId: string): WorkOrderTimeoutIn
 export function getTimeoutWorkOrders(status?: TimeoutStatus): WorkOrder[] {
   const db = getDatabase();
   const allInRepair = db.prepare(`
-    SELECT * FROM work_orders 
+    SELECT * FROM work_orders
     WHERE status = 'in_repair' AND in_repair_at IS NOT NULL
     ORDER BY in_repair_at ASC
   `).all() as WorkOrder[];
