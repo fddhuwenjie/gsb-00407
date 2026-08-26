@@ -112,6 +112,8 @@ export interface PartTransaction {
   quantity: number;
   before_balance: number;
   after_balance: number;
+  before_preempt: number;
+  after_preempt: number;
   operator: string;
   remark: string;
   created_at: string;

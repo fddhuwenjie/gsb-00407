@@ -58,9 +58,13 @@ import {
   batchCreateSchedules,
 } from '../src/services/technicianService';
 import { exportWorkOrderDetails, listExportRecords } from '../src/services/exportService';
-import { BusinessError } from '../src/utils';
+import { BusinessError, generateId } from '../src/utils';
 import * as fs from 'fs';
 import * as path from 'path';
+import Database from 'better-sqlite3';
+import express from 'express';
+import * as http from 'http';
+import workOrdersRouter from '../src/routes/workOrders';
 
 let dbPath: string;
 
@@ -472,7 +476,7 @@ describe('Work Order Management', () => {
     }).toThrow(BusinessError);
   });
 
-  test('should cancel work order and return parts', () => {
+  test('should cancel work order and release reserved parts without deducting stock', () => {
     const vehicle = createVehicle({
       plate_number: '京W00010',
       model: '传祺GS4',
@@ -494,21 +498,26 @@ describe('Work Order Management', () => {
     });
 
     assignWorkOrder(order.id, testTechnicianId);
-    useSparePart(order.id, part.id, 2, '仓库管理员');
+    preemptSparePart(order.id, part.id, 2, '仓库管理员');
 
-    const partAfterUse = getSparePartById(part.id);
-    expect(partAfterUse!.stock_quantity).toBe(8);
+    const partAfterPreempt = getSparePartById(part.id);
+    expect(partAfterPreempt!.stock_quantity).toBe(10);
+    expect(partAfterPreempt!.preempt_quantity).toBe(2);
+    expect(partAfterPreempt!.available_quantity).toBe(8);
 
     cancelWorkOrder(order.id, '客户取消维修', '管理员');
 
     const cancelled = getWorkOrderById(order.id);
     expect(cancelled!.status).toBe('cancelled');
 
-    const partAfterReturn = getSparePartById(part.id);
-    expect(partAfterReturn!.stock_quantity).toBe(10);
+    const partAfterCancel = getSparePartById(part.id);
+    expect(partAfterCancel!.stock_quantity).toBe(10);
+    expect(partAfterCancel!.preempt_quantity).toBe(0);
+    expect(partAfterCancel!.available_quantity).toBe(10);
 
-    const parts = getWorkOrderParts(order.id);
-    expect(parts.every(p => p.returned)).toBe(true);
+    const preempts = getWorkOrderPreempts(order.id);
+    expect(preempts.length).toBe(1);
+    expect(preempts.every(p => p.status === 'released')).toBe(true);
   });
 
   test('should update health record after repair completion', () => {
@@ -610,12 +619,23 @@ describe('Spare Part Management', () => {
 
     assignWorkOrder(order.id, testTechnicianId);
 
-    expect(() => {
-      useSparePart(order.id, part.id, 4, '仓库管理员');
-    }).toThrow(BusinessError);
+    let error: BusinessError | undefined;
+    try {
+      preemptSparePart(order.id, part.id, 4, '仓库管理员');
+    } catch (e) {
+      error = e as BusinessError;
+    }
+
+    expect(error).toBeDefined();
+    expect(error!.code).toBe('INSUFFICIENT_STOCK');
+
+    const partAfter = getSparePartById(part.id);
+    expect(partAfter!.stock_quantity).toBe(2);
+    expect(partAfter!.preempt_quantity).toBe(0);
+    expect(partAfter!.available_quantity).toBe(2);
   });
 
-  test('should reject duplicate part usage in same work order', () => {
+  test('should reject direct stock consumption during repair (reservation only)', () => {
     const vehicle = createVehicle({
       plate_number: '京Z00013',
       model: '奔腾B70',
@@ -637,11 +657,22 @@ describe('Spare Part Management', () => {
     });
 
     assignWorkOrder(order.id, testTechnicianId);
-    useSparePart(order.id, part.id, 1, '仓库管理员');
 
-    expect(() => {
+    let error: BusinessError | undefined;
+    try {
       useSparePart(order.id, part.id, 1, '仓库管理员');
-    }).toThrow(BusinessError);
+    } catch (e) {
+      error = e as BusinessError;
+    }
+
+    expect(error).toBeDefined();
+    expect(error!.code).toBe('PART_RESERVATION_REQUIRED');
+
+    const partAfter = getSparePartById(part.id);
+    expect(partAfter!.stock_quantity).toBe(20);
+    expect(partAfter!.preempt_quantity).toBe(0);
+    expect(partAfter!.available_quantity).toBe(20);
+    expect(getWorkOrderParts(order.id).length).toBe(0);
   });
 
   test('should get low stock warning', () => {
@@ -809,7 +840,7 @@ describe('Edge Cases and Data Consistency', () => {
     });
 
     assignWorkOrder(order.id, testTechnicianId);
-    useSparePart(order.id, part.id, 3, '仓库管理员');
+    preemptSparePart(order.id, part.id, 3, '仓库管理员');
 
     closeDatabase();
 
@@ -820,7 +851,9 @@ describe('Edge Cases and Data Consistency', () => {
     expect(vehicleAfter!.status).toBe('in_repair');
 
     const partAfter = getSparePartById(part.id);
-    expect(partAfter!.stock_quantity).toBe(17);
+    expect(partAfter!.stock_quantity).toBe(20);
+    expect(partAfter!.preempt_quantity).toBe(3);
+    expect(partAfter!.available_quantity).toBe(17);
 
     const orderAfter = getWorkOrderById(order.id);
     expect(orderAfter).toBeDefined();
@@ -828,9 +861,10 @@ describe('Edge Cases and Data Consistency', () => {
 
     const transactions = listPartTransactions(undefined, order.id);
     expect(transactions.length).toBeGreaterThan(0);
+    expect(transactions.some(t => t.type === 'preempt')).toBe(true);
   });
 
-  test('should get work order detail with parts', () => {
+  test('should get work order detail with reserved parts during repair and consumed parts after completion', () => {
     const vehicle = createVehicle({
       plate_number: '京E20005',
       model: '东风风神',
@@ -852,13 +886,31 @@ describe('Edge Cases and Data Consistency', () => {
     });
 
     assignWorkOrder(order.id, testTechnicianId);
-    useSparePart(order.id, part.id, 2, '仓管');
+    preemptSparePart(order.id, part.id, 2, '仓管');
+
+    const detailInRepair = getWorkOrderDetail(order.id);
+    expect(detailInRepair.workOrder).toBeDefined();
+    expect(detailInRepair.parts.length).toBe(0);
+    expect(detailInRepair.preempts.length).toBe(1);
+    expect(detailInRepair.preempts[0].part_name).toBe('防冻液');
+    expect(detailInRepair.preempts[0].quantity).toBe(2);
+
+    const partDuringRepair = getSparePartById(part.id);
+    expect(partDuringRepair!.stock_quantity).toBe(30);
+    expect(partDuringRepair!.available_quantity).toBe(28);
+
+    completeWorkOrder(order.id, '防冻液更换完成');
+    acceptWorkOrder(order.id, '验收通过', '质检员');
 
     const detail = getWorkOrderDetail(order.id);
-    expect(detail.workOrder).toBeDefined();
     expect(detail.parts.length).toBe(1);
     expect(detail.parts[0].part_name).toBe('防冻液');
     expect(detail.parts[0].quantity).toBe(2);
+
+    const partAfterAccept = getSparePartById(part.id);
+    expect(partAfterAccept!.stock_quantity).toBe(28);
+    expect(partAfterAccept!.preempt_quantity).toBe(0);
+    expect(partAfterAccept!.available_quantity).toBe(28);
   });
 
   test('should update vehicle last maintenance info after acceptance', () => {
@@ -1533,10 +1585,11 @@ describe('Work Order Statistics', () => {
     });
 
     assignWorkOrder(order.id, testTechnicianId);
-    useSparePart(order.id, part.id, 2, '管理员');
+    preemptSparePart(order.id, part.id, 2, '管理员');
 
     const stats = getWorkOrderStatistics({ part_id: part.id });
     expect(stats.length).toBeGreaterThan(0);
+    expect(stats.some(s => s.id === order.id)).toBe(true);
   });
 
   test('should get statistics filtered by status and fault level', () => {
@@ -1649,5 +1702,498 @@ describe('Data Consistency After Restart', () => {
     const orderAfter = getWorkOrderById(order.id);
     expect(orderAfter).toBeDefined();
     expect(orderAfter!.in_repair_at).toBeTruthy();
+  });
+});
+
+describe('Concurrent Part Reservation', () => {
+  test('two concurrent work orders cannot over-reserve the same part', () => {
+    const part = createSparePart({
+      name: '并发预留件',
+      code: 'CONCUR-PART-001',
+      unit: '个',
+      stock_quantity: 10,
+      unit_price: 100,
+    });
+
+    const mkOrder = (plate: string, title: string) => {
+      const vehicle = createVehicle({
+        plate_number: plate,
+        model: '并发测试车',
+        purchase_date: '2024-01-01',
+      });
+      const order = createWorkOrder({
+        vehicle_id: vehicle.id,
+        title,
+        fault_level: 'minor',
+      });
+      assignWorkOrder(order.id, testTechnicianId);
+      return order;
+    };
+
+    const orderA = mkOrder('京-CONC-001', '并发工单A');
+    const orderB = mkOrder('京-CONC-002', '并发工单B');
+    const orderC = mkOrder('京-CONC-003', '并发工单C');
+
+    const preemptA = preemptSparePart(orderA.id, part.id, 6, '仓管');
+    expect(preemptA.status).toBe('preempted');
+
+    let errorB: BusinessError | undefined;
+    try {
+      preemptSparePart(orderB.id, part.id, 6, '仓管');
+    } catch (e) {
+      errorB = e as BusinessError;
+    }
+    expect(errorB).toBeDefined();
+    expect(errorB!.code).toBe('INSUFFICIENT_STOCK');
+
+    expect(getWorkOrderPreempts(orderB.id, 'preempted').length).toBe(0);
+
+    const partAfterFailed = getSparePartById(part.id);
+    expect(partAfterFailed!.stock_quantity).toBe(10);
+    expect(partAfterFailed!.preempt_quantity).toBe(6);
+    expect(partAfterFailed!.available_quantity).toBe(4);
+
+    preemptSparePart(orderB.id, part.id, 4, '仓管');
+
+    expect(() => preemptSparePart(orderC.id, part.id, 1, '仓管')).toThrow(BusinessError);
+
+    const finalPart = getSparePartById(part.id);
+    expect(finalPart!.stock_quantity).toBe(10);
+    expect(finalPart!.preempt_quantity).toBe(10);
+    expect(finalPart!.available_quantity).toBe(0);
+    expect(finalPart!.available_quantity).toBe(finalPart!.stock_quantity - finalPart!.preempt_quantity);
+
+    completeWorkOrder(orderA.id, '维修完成');
+    acceptWorkOrder(orderA.id, '验收通过', '质检员');
+
+    const partAfterAcceptA = getSparePartById(part.id);
+    expect(partAfterAcceptA!.stock_quantity).toBe(4);
+    expect(partAfterAcceptA!.preempt_quantity).toBe(4);
+    expect(partAfterAcceptA!.available_quantity).toBe(0);
+
+    cancelWorkOrder(orderB.id, '工单B取消', '管理员');
+
+    const partAfterCancelB = getSparePartById(part.id);
+    expect(partAfterCancelB!.stock_quantity).toBe(4);
+    expect(partAfterCancelB!.preempt_quantity).toBe(0);
+    expect(partAfterCancelB!.available_quantity).toBe(4);
+  });
+
+  test('reservation committed by another database connection cannot cause over-reservation', () => {
+    const part = createSparePart({
+      name: '跨连接并发件',
+      code: 'CONCUR-PART-002',
+      unit: '个',
+      stock_quantity: 10,
+      unit_price: 10,
+    });
+
+    const vehicle = createVehicle({
+      plate_number: '京-CONC-004',
+      model: '跨连接测试车',
+      purchase_date: '2024-01-01',
+    });
+
+    const order = createWorkOrder({
+      vehicle_id: vehicle.id,
+      title: '本端工单',
+      fault_level: 'minor',
+    });
+    assignWorkOrder(order.id, testTechnicianId);
+
+    const competitorOrder = createWorkOrder({
+      vehicle_id: vehicle.id,
+      title: '竞争连接工单',
+      fault_level: 'minor',
+    });
+
+    const otherDb = new Database(dbPath);
+    try {
+      otherDb.pragma('journal_mode = WAL');
+      otherDb.pragma('foreign_keys = ON');
+      const ts = new Date().toISOString();
+
+      const otherTx = otherDb.transaction(() => {
+        const res = otherDb.prepare(`
+          UPDATE spare_parts
+          SET preempt_quantity = preempt_quantity + 6,
+              available_quantity = available_quantity - 6,
+              updated_at = ?
+          WHERE id = ? AND available_quantity >= 6
+        `).run(ts, part.id);
+        expect(res.changes).toBe(1);
+
+        otherDb.prepare(`
+          INSERT INTO part_preempts (
+            id, work_order_id, part_id, part_name, quantity, unit_price,
+            status, preempted_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'preempted', ?)
+        `).run(generateId(), competitorOrder.id, part.id, part.name, 6, part.unit_price, ts);
+      });
+      otherTx();
+
+      let error: BusinessError | undefined;
+      try {
+        preemptSparePart(order.id, part.id, 6, '仓管');
+      } catch (e) {
+        error = e as BusinessError;
+      }
+      expect(error).toBeDefined();
+      expect(error!.code).toBe('INSUFFICIENT_STOCK');
+
+      const after = getSparePartById(part.id);
+      expect(after!.stock_quantity).toBe(10);
+      expect(after!.preempt_quantity).toBe(6);
+      expect(after!.available_quantity).toBe(4);
+      expect(after!.available_quantity).toBe(after!.stock_quantity - after!.preempt_quantity);
+
+      expect(getWorkOrderPreempts(order.id, 'preempted').length).toBe(0);
+
+      preemptSparePart(order.id, part.id, 4, '仓管');
+
+      const finalPart = getSparePartById(part.id);
+      expect(finalPart!.preempt_quantity).toBe(10);
+      expect(finalPart!.available_quantity).toBe(0);
+
+      expect(() => preemptSparePart(competitorOrder.id, part.id, 1, '仓管')).toThrow(BusinessError);
+    } finally {
+      otherDb.close();
+    }
+  });
+});
+
+describe('Reservation Release on Cancel and Reject', () => {
+  test('cancel releases reservations and writes release transactions', () => {
+    const part = createSparePart({
+      name: '取消释放件',
+      code: 'RELEASE-001',
+      unit: '个',
+      stock_quantity: 10,
+    });
+
+    const vehicle = createVehicle({
+      plate_number: '京-REL-001',
+      model: '释放测试车',
+      purchase_date: '2024-01-01',
+    });
+
+    const order = createWorkOrder({
+      vehicle_id: vehicle.id,
+      title: '取消释放工单',
+      fault_level: 'minor',
+    });
+
+    assignWorkOrder(order.id, testTechnicianId);
+    preemptSparePart(order.id, part.id, 3, '仓管');
+
+    cancelWorkOrder(order.id, '客户取消', '管理员');
+
+    const partAfter = getSparePartById(part.id);
+    expect(partAfter!.stock_quantity).toBe(10);
+    expect(partAfter!.preempt_quantity).toBe(0);
+    expect(partAfter!.available_quantity).toBe(10);
+
+    const releases = listPartTransactions(part.id, order.id, 'preempt_release');
+    expect(releases.length).toBe(1);
+    expect(releases[0].quantity).toBe(3);
+    expect(releases[0].after_preempt).toBe(0);
+
+    const preempts = getWorkOrderPreempts(order.id);
+    expect(preempts.length).toBe(1);
+    expect(preempts.every(p => p.status === 'released')).toBe(true);
+  });
+
+  test('reject (return) releases reservations without deducting stock', () => {
+    const part = createSparePart({
+      name: '驳回释放件',
+      code: 'RELEASE-002',
+      unit: '个',
+      stock_quantity: 50,
+      unit_price: 20,
+    });
+
+    const vehicle = createVehicle({
+      plate_number: '京-REL-002',
+      model: '驳回测试车',
+      purchase_date: '2024-01-01',
+    });
+
+    const order = createWorkOrder({
+      vehicle_id: vehicle.id,
+      title: '驳回释放工单',
+      fault_level: 'minor',
+    });
+
+    assignWorkOrder(order.id, testTechnicianId);
+    preemptSparePart(order.id, part.id, 8, '仓管');
+    completeWorkOrder(order.id, '维修完成');
+
+    rejectWorkOrder(order.id, '质量不达标', '质检员');
+
+    const partAfter = getSparePartById(part.id);
+    expect(partAfter!.stock_quantity).toBe(50);
+    expect(partAfter!.preempt_quantity).toBe(0);
+    expect(partAfter!.available_quantity).toBe(50);
+
+    const releases = listPartTransactions(part.id, order.id, 'preempt_release');
+    expect(releases.length).toBe(1);
+    expect(releases[0].quantity).toBe(8);
+
+    expect(getWorkOrderById(order.id)!.status).toBe('rejected');
+  });
+
+  test('cannot cancel a completed order', () => {
+    const vehicle = createVehicle({
+      plate_number: '京-REL-003',
+      model: '完成测试车',
+      purchase_date: '2024-01-01',
+    });
+
+    const order = createWorkOrder({
+      vehicle_id: vehicle.id,
+      title: '已完成工单',
+      fault_level: 'minor',
+    });
+
+    assignWorkOrder(order.id, testTechnicianId);
+    completeWorkOrder(order.id, '维修完成');
+    acceptWorkOrder(order.id, '验收通过', '质检员');
+
+    let error: BusinessError | undefined;
+    try {
+      cancelWorkOrder(order.id, '尝试取消已完成工单', '管理员');
+    } catch (e) {
+      error = e as BusinessError;
+    }
+
+    expect(error).toBeDefined();
+    expect(error!.code).toBe('INVALID_STATUS');
+    expect(getWorkOrderById(order.id)!.status).toBe('completed');
+  });
+
+  test('cannot cancel an order twice', () => {
+    const vehicle = createVehicle({
+      plate_number: '京-REL-004',
+      model: '重复取消测试车',
+      purchase_date: '2024-01-01',
+    });
+
+    const order = createWorkOrder({
+      vehicle_id: vehicle.id,
+      title: '重复取消工单',
+      fault_level: 'minor',
+    });
+
+    assignWorkOrder(order.id, testTechnicianId);
+    cancelWorkOrder(order.id, '第一次取消', '管理员');
+
+    expect(() => cancelWorkOrder(order.id, '第二次取消', '管理员')).toThrow(BusinessError);
+    expect(getWorkOrderById(order.id)!.status).toBe('cancelled');
+  });
+});
+
+describe('Illegal Status Transitions (HTTP 4xx)', () => {
+  let server: http.Server;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    const app = express();
+    app.use(express.json());
+    app.use('/api/work-orders', workOrdersRouter);
+    server = app.listen(0);
+    await new Promise<void>((resolve, reject) => {
+      server.once('listening', () => resolve());
+      server.once('error', reject);
+    });
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    baseUrl = `http://127.0.0.1:${port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+
+  function call(method: string, urlPath: string, body?: unknown): Promise<{ status: number; body: any }> {
+    return new Promise((resolve, reject) => {
+      const payload = body !== undefined ? JSON.stringify(body) : null;
+      const headers: Record<string, string> = {};
+      if (payload) {
+        headers['Content-Type'] = 'application/json';
+        headers['Content-Length'] = String(Buffer.byteLength(payload));
+      }
+      const req = http.request(
+        `${baseUrl}${urlPath}`,
+        { method, headers },
+        res => {
+          let chunks = '';
+          res.on('data', c => (chunks += c));
+          res.on('end', () => {
+            resolve({ status: res.statusCode ?? 0, body: chunks ? JSON.parse(chunks) : null });
+          });
+        }
+      );
+      req.on('error', reject);
+      if (payload) req.write(payload);
+      req.end();
+    });
+  }
+
+  test('illegal status transitions return 4xx and valid flow succeeds', async () => {
+    const vehicle = createVehicle({
+      plate_number: '京-HTTP-001',
+      model: 'HTTP状态测试车',
+      purchase_date: '2024-01-01',
+    });
+
+    const part = createSparePart({
+      name: 'HTTP测试件',
+      code: 'HTTP-PART-001',
+      unit: '个',
+      stock_quantity: 5,
+      unit_price: 30,
+    });
+
+    const order = createWorkOrder({
+      vehicle_id: vehicle.id,
+      title: 'HTTP状态流转工单',
+      fault_level: 'minor',
+    });
+
+    let res = await call('POST', `/api/work-orders/${order.id}/complete`, { completion_result: 'x' });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_STATUS');
+
+    res = await call('POST', `/api/work-orders/${order.id}/accept`, { acceptance_result: 'x', accepted_by: 't' });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_STATUS');
+
+    res = await call('POST', `/api/work-orders/${order.id}/reject`, { reject_reason: 'x', operator: 't' });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_STATUS');
+
+    res = await call('POST', `/api/work-orders/${order.id}/preempt-parts`, {
+      part_id: part.id,
+      quantity: 2,
+      operator: 't',
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_STATUS');
+
+    res = await call('POST', `/api/work-orders/${order.id}/assign`, { assigned_to: testTechnicianId });
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('in_repair');
+
+    res = await call('POST', `/api/work-orders/${order.id}/assign`, { assigned_to: testTechnicianId });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_STATUS');
+
+    res = await call('POST', `/api/work-orders/${order.id}/parts`, {
+      part_id: part.id,
+      quantity: 1,
+      operator: 't',
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('PART_RESERVATION_REQUIRED');
+
+    res = await call('POST', `/api/work-orders/${order.id}/preempt-parts`, {
+      part_id: part.id,
+      quantity: 2,
+      operator: '仓管',
+    });
+    expect(res.status).toBe(201);
+    expect(res.body.status).toBe('preempted');
+
+    const partInRepair = getSparePartById(part.id);
+    expect(partInRepair!.stock_quantity).toBe(5);
+    expect(partInRepair!.available_quantity).toBe(3);
+
+    res = await call('POST', `/api/work-orders/${order.id}/complete`, { completion_result: '维修完成' });
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('pending_acceptance');
+
+    res = await call('POST', `/api/work-orders/${order.id}/complete`, { completion_result: '再次完工' });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_STATUS');
+
+    res = await call('POST', `/api/work-orders/${order.id}/preempt-parts`, {
+      part_id: part.id,
+      quantity: 1,
+      operator: 't',
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_STATUS');
+
+    res = await call('POST', `/api/work-orders/${order.id}/reject`, {
+      reject_reason: '质量不达标',
+      operator: '质检员',
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('rejected');
+
+    const partAfterReject = getSparePartById(part.id);
+    expect(partAfterReject!.stock_quantity).toBe(5);
+    expect(partAfterReject!.preempt_quantity).toBe(0);
+    expect(partAfterReject!.available_quantity).toBe(5);
+  });
+
+  test('completed order rejects further transitions and stock was deducted at completion', async () => {
+    const vehicle = createVehicle({
+      plate_number: '京-HTTP-002',
+      model: 'HTTP完工测试车',
+      purchase_date: '2024-01-01',
+    });
+
+    const part = createSparePart({
+      name: 'HTTP完工件',
+      code: 'HTTP-PART-002',
+      unit: '个',
+      stock_quantity: 8,
+      unit_price: 15,
+    });
+
+    const order = createWorkOrder({
+      vehicle_id: vehicle.id,
+      title: 'HTTP完工工单',
+      fault_level: 'minor',
+    });
+
+    await call('POST', `/api/work-orders/${order.id}/assign`, { assigned_to: testTechnicianId });
+    const preemptRes = await call('POST', `/api/work-orders/${order.id}/preempt-parts`, {
+      part_id: part.id,
+      quantity: 3,
+      operator: '仓管',
+    });
+    expect(preemptRes.status).toBe(201);
+
+    await call('POST', `/api/work-orders/${order.id}/complete`, { completion_result: 'done' });
+
+    const acceptRes = await call('POST', `/api/work-orders/${order.id}/accept`, {
+      acceptance_result: 'pass',
+      accepted_by: 'qc',
+    });
+    expect(acceptRes.status).toBe(200);
+    expect(acceptRes.body.status).toBe('completed');
+
+    let res = await call('POST', `/api/work-orders/${order.id}/complete`, { completion_result: 'x' });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_STATUS');
+
+    res = await call('POST', `/api/work-orders/${order.id}/accept`, { acceptance_result: 'x', accepted_by: 't' });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_STATUS');
+
+    res = await call('POST', `/api/work-orders/${order.id}/assign`, { assigned_to: testTechnicianId });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_STATUS');
+
+    res = await call('POST', `/api/work-orders/${order.id}/cancel`, { cancel_reason: 'x', operator: 't' });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_STATUS');
+
+    const partAfter = getSparePartById(part.id);
+    expect(partAfter!.stock_quantity).toBe(5);
+    expect(partAfter!.preempt_quantity).toBe(0);
+    expect(partAfter!.available_quantity).toBe(5);
   });
 });

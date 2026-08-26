@@ -15,8 +15,6 @@ import { generateId, now, BusinessError, validateRequiredFields } from '../utils
 import { getVehicleById, updateVehicle, incrementRepairCount, updateLastFaultLevel } from './vehicleService';
 import { getMaintenancePlanById, completeMaintenancePlan, checkAndGeneratePlansForFault } from './maintenancePlanService';
 import {
-  getSparePartById,
-  consumePart,
   returnPart,
   getWorkOrderParts,
   preemptPart,
@@ -236,16 +234,14 @@ export function useSparePart(orderId: string, partId: string, quantity: number, 
     throw new BusinessError('INVALID_STATUS', '只有维修中状态的工单才能领用备件');
   }
 
-  const part = getSparePartById(partId);
-  if (!part) {
-    throw new BusinessError('PART_NOT_FOUND', '备件不存在');
-  }
-
   if (quantity <= 0) {
     throw new BusinessError('INVALID_QUANTITY', '领用数量必须大于0');
   }
 
-  return consumePart(orderId, partId, quantity, operator);
+  throw new BusinessError(
+    'PART_RESERVATION_REQUIRED',
+    '维修中只能预留可用备件，实际消耗在工单完工验收通过后才扣减，请调用预占备件接口'
+  );
 }
 
 export function completeWorkOrder(id: string, completionResult: string): WorkOrder {
@@ -340,13 +336,15 @@ export function rejectWorkOrder(id: string, rejectReason: string, operator: stri
   return getWorkOrderById(id)!;
 }
 
+const CANCELLABLE_STATUSES: WorkOrderStatus[] = ['pending_assign', 'in_repair', 'pending_acceptance', 'rejected'];
+
 export function cancelWorkOrder(id: string, cancelReason: string, operator: string): WorkOrder {
   const order = getWorkOrderById(id);
   if (!order) {
     throw new BusinessError('ORDER_NOT_FOUND', '工单不存在');
   }
 
-  if (order.status === 'completed' || order.status === 'cancelled') {
+  if (!CANCELLABLE_STATUSES.includes(order.status)) {
     throw new BusinessError('INVALID_STATUS', '已完成或已作废的工单不能再次作废');
   }
 
@@ -569,7 +567,6 @@ export function getWorkOrderStatistics(filter: WorkOrderStatisticsFilter): WorkO
   const result: WorkOrderStatisticsItem[] = rows.map(row => {
     const timeoutInfo = getWorkOrderTimeoutInfo(row.id);
     const parts = getWorkOrderParts(row.id);
-    const preempts = getWorkOrderPreempts(row.id, 'confirmed');
 
     const partsCount = parts.length;
     let totalCost = 0;
@@ -578,9 +575,6 @@ export function getWorkOrderStatistics(filter: WorkOrderStatisticsFilter): WorkO
       if (!p.returned) {
         totalCost += p.quantity * p.unit_price;
       }
-    }
-    for (const p of preempts) {
-      totalCost += p.quantity * p.unit_price;
     }
 
     return {
