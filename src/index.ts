@@ -7,7 +7,7 @@ import sparePartsRouter from './routes/spareParts';
 import exportsRouter from './routes/exports';
 import techniciansRouter from './routes/technicians';
 
-initDatabase();
+initDatabase(process.env.DB_PATH);
 
 const app = express();
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
