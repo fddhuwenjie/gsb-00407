@@ -223,6 +223,10 @@ function createTables(db: Database.Database): void {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_part_preempts_active
+      ON part_preempts(work_order_id, part_id)
+      WHERE status = 'preempted';
   `);
 
   migrateAndSeed(db);
@@ -253,6 +257,12 @@ function migrateAndSeed(db: Database.Database): void {
   }
 
   db.prepare('UPDATE spare_parts SET available_quantity = stock_quantity - preempt_quantity').run();
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_part_preempts_active
+      ON part_preempts(work_order_id, part_id)
+      WHERE status = 'preempted';
+  `);
 
   const ptColumns = db.prepare("PRAGMA table_info(part_transactions)").all() as { name: string }[];
   const ptColNames = ptColumns.map(c => c.name);
